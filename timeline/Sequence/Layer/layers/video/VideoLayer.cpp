@@ -283,8 +283,11 @@ void VideoLayer::playerFileEnd(VideoPlayerEngine* player)
 		VideoLayerClip* clip = isOverlap ? overlapClip.get() : currentClip.get();
 		if (clip != nullptr && getLocalTimeForClip(clip) < clip->clipDuration)
 		{
+			// Seeks / keep-open transitions can emit spurious EOF. Re-seeking on
+			// every one of those creates a play/seek loop that kills NDI audio.
 			const juce::uint32 now = juce::Time::getMillisecondCounter();
-			if (now - lastResyncTimeMs > 300)
+			if (player->isPlaying()) return;
+			if (now - lastResyncTimeMs > 1000)
 			{
 				lastResyncTimeMs = now;
 				needsResync = true;
@@ -353,9 +356,14 @@ void VideoLayer::syncPlaybackState()
 		if (sequence->isPlaying->boolValue())
 		{
 			player->setPlaySpeed(sequence->playSpeed->floatValue());
-			if (!player->isPlaying() || forceSeek)
-			{
+			const double drift = std::abs((double) localTime - player->getPosition());
+			// Only hard-seek when drift is meaningful. Soft EOF resyncs used to
+			// seek+play every 300ms, which spammed "play" and muted NDI.
+			if (forceSeek && drift > 0.15)
 				player->setPosition(localTime);
+			if (!player->isPlaying())
+			{
+				if (drift > 0.05) player->setPosition(localTime);
 				player->play();
 			}
 		}
