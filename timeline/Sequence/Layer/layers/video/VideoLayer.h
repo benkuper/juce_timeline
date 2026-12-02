@@ -52,20 +52,6 @@ public:
 	String totalTimeExpandedForFile;
 
 	// Per-instance diagnostics (message thread).
-	struct PlaybackStats
-	{
-		int syncCalls = 0;
-		int earlyReturns = 0;
-		int playStarts = 0;
-		int stopCalls = 0;
-		int resyncs = 0;
-		juce::int64 costUs = 0;
-		juce::int64 maxCostUs = 0;
-		juce::uint32 lastLogMs = 0;
-		juce::uint32 lastExitLogMs = 0;
-		String lastExitLog;
-	} playbackStats;
-
 	FloatParameter* volume;
 
 	virtual void clearItem() override;
@@ -76,7 +62,6 @@ public:
 	virtual void loadCurrentClip();     // message thread only
 	virtual void loadOverlapClip();
 	virtual void syncPlaybackState();   // message thread only
-	void logSyncExit(const String& why);
 
 	void applyVolumeToPlayer();
 

@@ -61,6 +61,8 @@ public:
 	virtual void setPosition(double pos) = 0;
 	virtual double getPosition() const = 0;
 	virtual double getDuration() const = 0;
+	// True while a seek is in flight. Compositor can hold the last FBO frame.
+	virtual bool isSeeking() const { return false; }
 
 	// Playback parameters
 	virtual void setPlaySpeed(float speed) = 0;

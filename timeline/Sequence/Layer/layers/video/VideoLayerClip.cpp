@@ -78,6 +78,14 @@ void VideoLayerClip::onContainerParameterChangedInternal(Parameter* p)
 		clipListeners.call(&ClipListener::clipSourceLoaded, this);
 	}
 
+	// Video has no stretch factor: core cannot exceed remaining media.
+	if ((p == coreLength || p == clipStartOffset) && clipDuration > 0.01)
+	{
+		const float maxLen = (float) juce::jmax(0.1, clipDuration - clipStartOffset->doubleValue());
+		if (coreLength->floatValue() > maxLen + 0.0005f)
+			coreLength->setValue(maxLen);
+	}
+
 	if (p == volume || p == fadeIn || p == fadeOut || p == opacity || p == width || p == height || p == size || p == x || p == y || p == blendMode)
 	{
 		clipListeners.call(&ClipListener::clipParamChanged, this);
@@ -86,6 +94,11 @@ void VideoLayerClip::onContainerParameterChangedInternal(Parameter* p)
 
 void VideoLayerClip::setCoreLength(float value, bool stretch, bool stickToCoreEnd)
 {
+	if (clipDuration > 0.01)
+	{
+		const float maxLen = (float) juce::jmax(0.1, clipDuration - (clipStartOffset != nullptr ? clipStartOffset->doubleValue() : 0.0));
+		value = juce::jmin(value, maxLen);
+	}
 	LayerBlock::setCoreLength(value, stretch, stickToCoreEnd);
 }
 
