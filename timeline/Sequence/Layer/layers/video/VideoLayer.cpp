@@ -248,6 +248,13 @@ void VideoLayer::playerFileLoaded(VideoPlayerEngine* player)
 		clip->coreLength->defaultValue = clip->clipLength->floatValue();
 		clip->coreLength->resetValue();
 	}
+	else if (clip->clipDuration > 0.01)
+	{
+		// Previously stretched past media — clamp so play never walks into EOF.
+		const float maxLen = (float) juce::jmax(0.1, clip->clipDuration - clip->clipStartOffset->doubleValue());
+		if (clip->coreLength->floatValue() > maxLen)
+			clip->coreLength->setValue(maxLen);
+	}
 	if (!isOverlap && clipManager.items.size() == 1
 		&& totalTimeExpandedForFile != clip->filePath->stringValue()
 		&& clip->getTotalLength() > sequence->totalTime->doubleValue()
@@ -352,6 +359,18 @@ void VideoLayer::syncPlaybackState()
 	{
 		if (player == nullptr || clip == nullptr || !player->isFileLoaded()) return;
 		const float localTime = getLocalTimeForClip(clip);
+		const double mediaDuration = clip->clipDuration;
+
+		// Past the real media end (stretched block / EOF): hold the last frame.
+		// Calling play() here re-arms pause=0 every tick and spam-logs "play".
+		if (mediaDuration > 0.01 && localTime >= mediaDuration - 0.02)
+		{
+			if (player->isPlaying()) player->pause();
+			const double hold = juce::jmax(0.0, mediaDuration - 0.05);
+			if (std::abs(player->getPosition() - hold) > 0.1)
+				player->setPosition((float) hold);
+			return;
+		}
 
 		if (sequence->isPlaying->boolValue())
 		{
