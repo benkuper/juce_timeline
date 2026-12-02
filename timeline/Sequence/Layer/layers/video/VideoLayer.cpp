@@ -307,7 +307,6 @@ void VideoLayer::playerFileEnd(VideoPlayerEngine* player)
 void VideoLayer::syncPlaybackState()
 {
 	if (moviePlayer == nullptr || overlapPlayer == nullptr || sequence == nullptr) return;
-	playbackStats.syncCalls++;
 	updateCurrentClip();
 
 	// Decoder ownership is changed only here on the message thread. If the
@@ -376,20 +375,31 @@ void VideoLayer::syncPlaybackState()
 		{
 			player->setPlaySpeed(sequence->playSpeed->floatValue());
 			const double drift = std::abs((double) localTime - player->getPosition());
-			// Only hard-seek when drift is meaningful. Soft EOF resyncs used to
-			// seek+play every 300ms, which spammed "play" and muted NDI.
-			if (forceSeek && drift > 0.15)
-				player->setPosition(localTime);
-			if (!player->isPlaying())
+			if (forceSeek)
 			{
-				if (drift > 0.05) player->setPosition(localTime);
+				// Loop / scrub: always snap. A clip that starts at sequence time 0
+				// stays loaded across the wrap, so stale lastTimePos≈0 + keep-open
+				// EOF pause can look like "already playing at 0" and skip recovery
+				// (shifting the clip forward works because it unloads at t=0).
+				player->setPosition(localTime);
+				player->play();
+			}
+			else if (!player->isPlaying())
+			{
+				// Mid-play hr-seeks freeze video for ~1–2s while audio keeps going.
+				if (drift > 0.1) player->setPosition(localTime);
 				player->play();
 			}
 		}
 		else
 		{
 			if (player->isPlaying()) player->pause();
-			player->setPosition(localTime);
+			// While parked, only seek when the playhead actually moved. Re-seeking
+			// every sync tick (sequence vs mpv jitter) kept firing hr-seeks and
+			// left CoreAudio/decoder cold for the next Play.
+			const double parkedDrift = std::abs((double) localTime - player->getPosition());
+			if (parkedDrift > 0.1)
+				player->setPosition(localTime);
 		}
 	};
 
@@ -487,14 +497,9 @@ void VideoLayer::itemsRemoved(Array<LayerBlock*> clips)
 void VideoLayer::clipSourceLoaded(VideoLayerClip* clip)
 {
 	if (isCurrentlyLoadingData || Engine::mainEngine->isLoadingFile)
-	{
-		NLOG(niceName, "clipSourceLoaded SKIPPED (engine loading)");
 		return;
-	}
 
 	if (clip == nullptr || clip->filePath->stringValue().isEmpty()) return;
-
-	NLOG(niceName, "clipSourceLoaded '" + clip->filePath->stringValue() + "'");
 
 	// Load synchronously instead of raising an async update : the message posted by
 	// markPlaybackDirty() right after a file drop is not guaranteed to be delivered before
@@ -564,12 +569,16 @@ void VideoLayer::sequenceLooped(Sequence*)
 {
 	needsResync = true;
 	updateCurrentClip();
-	markPlaybackDirty();
+	// Sync immediately: the async 33ms throttle can clear needsResync on a stale
+	// tick, leaving a time-0 clip parked on the last frame after the wrap.
+	syncPlaybackState();
 }
 
 void VideoLayer::sequencePlayStateChanged(Sequence*)
 {
-	forceResyncOnPlay = sequence->isPlaying->boolValue();
+	// Default off: Play is unpause when already prerolled. Only seek when drift
+	// is large; never stack a second force-seek from syncPlaybackState.
+	forceResyncOnPlay = false;
 
 	updateCurrentClip();
 	markPlaybackDirty();
@@ -597,7 +606,12 @@ void VideoLayer::sequencePlayStateChanged(Sequence*)
 			applyVolumeToPlayer();
 			if (moviePlayer->isFileLoaded())
 			{
-				moviePlayer->setPosition(getLocalTime());
+				const float localTime = getLocalTime();
+				const double drift = std::abs((double) localTime - moviePlayer->getPosition());
+				// Already on the playhead (paused preroll) → unpause only.
+				// Seeking here with hr-seek stalls video then audio for ~1–2s.
+				if (drift > 0.1)
+					moviePlayer->setPosition(localTime);
 				moviePlayer->play();
 			}
 		}
@@ -605,17 +619,13 @@ void VideoLayer::sequencePlayStateChanged(Sequence*)
 	else
 	{
 		if (moviePlayer->isPlaying()) moviePlayer->pause();
-		if (moviePlayer->isFileLoaded()) moviePlayer->setPosition(getLocalTime());
+		if (moviePlayer->isFileLoaded())
+		{
+			const float localTime = getLocalTime();
+			if (std::abs((double) localTime - moviePlayer->getPosition()) > 0.1)
+				moviePlayer->setPosition(localTime);
+		}
 	}
-}
-
-void VideoLayer::logSyncExit(const String& why)
-{
-	const juce::uint32 now = juce::Time::getMillisecondCounter();
-	if (playbackStats.lastExitLog == why && now - playbackStats.lastExitLogMs < 1000) return;
-	playbackStats.lastExitLog = why;
-	playbackStats.lastExitLogMs = now;
-	NLOG(niceName, why);
 }
 
 void VideoLayer::loadOverlapClip()
