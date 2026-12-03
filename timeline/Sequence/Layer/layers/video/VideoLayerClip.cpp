@@ -92,7 +92,9 @@ void VideoLayerClip::onContainerParameterChangedInternal(Parameter* p)
 			coreLength->setValue(maxLen);
 	}
 
-	if (p == volume || p == fadeIn || p == fadeOut || p == opacity || p == width || p == height || p == size || p == x || p == y || p == blendMode)
+	if (p == time || p == coreLength || p == clipStartOffset
+		|| p == volume || p == fadeIn || p == fadeOut || p == opacity
+		|| p == width || p == height || p == size || p == x || p == y || p == blendMode)
 	{
 		clipListeners.call(&ClipListener::clipParamChanged, this);
 	}

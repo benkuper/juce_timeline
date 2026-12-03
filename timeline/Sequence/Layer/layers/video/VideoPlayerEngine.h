@@ -56,6 +56,9 @@ public:
 	virtual void pause() = 0;
 	virtual void stop() = 0;
 	virtual bool isPlaying() const = 0;
+	// True after keep-open parked on the last frame (eof-reached). Used to force
+	// a seek/play recovery when a clip starts at sequence time 0.
+	virtual bool reachedEOF() const { return false; }
 
 	// Seeking & position
 	virtual void setPosition(double pos) = 0;
