@@ -27,6 +27,8 @@ public:
 
 	std::unique_ptr<VideoPlayerEngine> moviePlayer;
 	std::unique_ptr<VideoPlayerEngine> overlapPlayer;
+	// Duration / poster probe — independent of the playhead playback slot.
+	std::unique_ptr<VideoPlayerEngine> probePlayer;
 
 	WeakReference<VideoLayerClip> currentClip;
 	WeakReference<VideoLayerClip> loadedClip;
@@ -34,6 +36,11 @@ public:
 	WeakReference<VideoLayerClip> overlapClip;
 	WeakReference<VideoLayerClip> loadedOverlapClip;
 	WeakReference<VideoLayerClip> pendingOverlapLoadClip;
+	WeakReference<VideoLayerClip> pendingProbeClip;
+	// After a video probe lands, keep the probe loaded briefly so CompositionRenderer
+	// can capture one poster frame when GL is available.
+	bool probeNeedsPoster = false;
+	int probePosterWaitTicks = 0;
 
 	bool settingPlayState;
 
@@ -62,6 +69,11 @@ public:
 	virtual void loadCurrentClip();     // message thread only
 	virtual void loadOverlapClip();
 	virtual void syncPlaybackState();   // message thread only
+	void applyMediaInfoToClip(VideoLayerClip* clip, double duration);
+	void startClipMediaProbe(VideoLayerClip* clip);
+	void finishProbePoster(VideoLayerClip* clip);
+	// Host override (Chataigne): fill the timeline filmstrip after media info is known.
+	virtual void generateClipThumbnails(VideoLayerClip* clip);
 
 	void applyVolumeToPlayer();
 

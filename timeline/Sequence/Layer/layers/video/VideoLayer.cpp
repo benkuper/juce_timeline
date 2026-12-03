@@ -28,8 +28,10 @@ VideoLayer::VideoLayer(Sequence* _sequence, var params) :
 
 	moviePlayer.reset(createVideoPlayer());
 	overlapPlayer.reset(createVideoPlayer());
+	probePlayer.reset(createVideoPlayer());
 	moviePlayer->addListener(this);
 	overlapPlayer->addListener(this);
+	probePlayer->addListener(this);
 }
 
 VideoLayer::~VideoLayer()
@@ -54,10 +56,18 @@ void VideoLayer::clearItem()
 		overlapPlayer->stop();
 		overlapPlayer->unload();
 	}
+	if (probePlayer != nullptr)
+	{
+		probePlayer->stop();
+		probePlayer->unload();
+	}
 	loadedClip = nullptr;
 	loadedOverlapClip = nullptr;
 	pendingLoadClip = nullptr;
 	pendingOverlapLoadClip = nullptr;
+	pendingProbeClip = nullptr;
+	probeNeedsPoster = false;
+	probePosterWaitTicks = 0;
 
 	settingPlayState = false;
 
@@ -226,8 +236,131 @@ void VideoLayer::loadCurrentClip()
 	}
 }
 
+void VideoLayer::applyMediaInfoToClip(VideoLayerClip* clip, double duration)
+{
+	if (clip == nullptr) return;
+
+	auto applyCoreLength = [clip](float mediaLen)
+	{
+		mediaLen = juce::jmax(0.1f, mediaLen);
+		clip->coreLength->defaultValue = mediaLen;
+		// New clips keep the LayerBlock default (10s). Always adopt media length
+		// when still at that default or not user-edited; otherwise only clamp up.
+		const bool atDefault = !clip->coreLength->isOverriden
+			|| std::abs(clip->coreLength->floatValue() - 10.0f) < 0.05f;
+		if (atDefault)
+			clip->coreLength->setValue(mediaLen);
+		else if (clip->coreLength->floatValue() > mediaLen)
+			clip->coreLength->setValue(mediaLen);
+	};
+
+	if (clip->isStillImage())
+	{
+		clip->clipDuration = 0;
+		constexpr float kDefaultStillLength = 5.0f;
+		clip->clipLength->setValue(kDefaultStillLength);
+		applyCoreLength(kDefaultStillLength);
+
+		// Instant poster from the image file (no decoder / GL needed).
+		const File f(clip->filePath->getAbsolutePath());
+		if (f.existsAsFile())
+		{
+			Image img = ImageFileFormat::loadFrom(f);
+			if (img.isValid())
+				clip->cacheThumbnail(0.0, img);
+		}
+	}
+	else
+	{
+		clip->clipDuration = juce::jmax(0.0, duration);
+		clip->clipLength->setValue((float) clip->clipDuration);
+		const float maxLen = (float) juce::jmax(0.1, clip->clipDuration - clip->clipStartOffset->doubleValue());
+		applyCoreLength(maxLen);
+	}
+
+	if (sequence != nullptr)
+	{
+		const double end = clip->time->doubleValue() + (double) clip->getTotalLength();
+		if (end > sequence->totalTime->doubleValue() && end > 0.0)
+			sequence->totalTime->setUndoableValue(sequence->totalTime->doubleValue(), end);
+	}
+}
+
+void VideoLayer::startClipMediaProbe(VideoLayerClip* clip)
+{
+	if (clip == nullptr || probePlayer == nullptr) return;
+	const String path = clip->filePath->stringValue();
+	if (path.isEmpty()) return;
+
+	if (clip->isStillImage())
+	{
+		applyMediaInfoToClip(clip, 0);
+		pendingProbeClip = nullptr;
+		probeNeedsPoster = false;
+		return;
+	}
+
+	pendingProbeClip = clip;
+	probeNeedsPoster = false;
+	probePosterWaitTicks = 0;
+	if (!probePlayer->load(path))
+	{
+		pendingProbeClip = nullptr;
+		NLOG(niceName, "Could not probe video file : " + path);
+	}
+}
+
+void VideoLayer::finishProbePoster(VideoLayerClip* clip)
+{
+	if (clip == nullptr || pendingProbeClip != clip) return;
+	probeNeedsPoster = false;
+	probePosterWaitTicks = 0;
+	pendingProbeClip = nullptr;
+	if (probePlayer != nullptr)
+		probePlayer->unload();
+}
+
+void VideoLayer::generateClipThumbnails(VideoLayerClip*)
+{
+}
+
 void VideoLayer::playerFileLoaded(VideoPlayerEngine* player)
 {
+	if (player == probePlayer.get())
+	{
+		if (pendingProbeClip == nullptr || pendingProbeClip.wasObjectDeleted())
+		{
+			pendingProbeClip = nullptr;
+			probeNeedsPoster = false;
+			if (probePlayer != nullptr) probePlayer->unload();
+			return;
+		}
+
+		VideoLayerClip* clip = pendingProbeClip.get();
+		if (player->getFilePath() != clip->filePath->stringValue())
+		{
+			pendingProbeClip = nullptr;
+			probeNeedsPoster = false;
+			probePlayer->unload();
+			return;
+		}
+
+		applyMediaInfoToClip(clip, player->getDuration());
+		lastLoadFailed = false;
+		lastLoadFailedPath.clear();
+
+		// Headless probe has no frames to show — unload once length is applied.
+		probeNeedsPoster = false;
+		probePosterWaitTicks = 0;
+		pendingProbeClip = nullptr;
+		probePlayer->unload();
+
+		generateClipThumbnails(clip);
+
+		markPlaybackDirty();
+		return;
+	}
+
 	const bool isOverlap = player == overlapPlayer.get();
 	WeakReference<VideoLayerClip>& pending = isOverlap ? pendingOverlapLoadClip : pendingLoadClip;
 	WeakReference<VideoLayerClip>& loaded = isOverlap ? loadedOverlapClip : loadedClip;
@@ -239,51 +372,37 @@ void VideoLayer::playerFileLoaded(VideoPlayerEngine* player)
 	loaded = clip;
 	lastLoadFailed = false;
 	lastLoadFailedPath.clear();
-	clip->clipDuration = player->getDuration();
-	if (clip->isStillImage())
+	applyMediaInfoToClip(clip, player->getDuration());
+
+	// Playback slot finished loading while the sequence is already running —
+	// seek/play immediately instead of waiting on the throttled sync.
+	if (sequence != nullptr && sequence->isPlaying->boolValue() && enabled->boolValue()
+		&& !isOverlap && currentClip == clip)
 	{
-		// mpv/VLC report a short artificial duration for photos (often ~1s).
-		// That must not cap timeline length — a still can be shown as long as needed.
-		clip->clipDuration = 0;
-		constexpr float kDefaultStillLength = 5.0f;
-		clip->clipLength->setValue(kDefaultStillLength);
-		if (!clip->coreLength->isOverriden)
-		{
-			clip->coreLength->defaultValue = kDefaultStillLength;
-			clip->coreLength->resetValue();
-		}
+		const float localTime = getLocalTimeForClip(clip);
+		player->setPosition(localTime);
+		player->play();
 	}
-	else
-	{
-		clip->clipLength->setValue((float) clip->clipDuration);
-		if (!clip->coreLength->isOverriden)
-		{
-			clip->coreLength->defaultValue = clip->clipLength->floatValue();
-			clip->coreLength->resetValue();
-		}
-		else if (clip->clipDuration > 0.01)
-		{
-			// Previously stretched past media — clamp so play never walks into EOF.
-			const float maxLen = (float) juce::jmax(0.1, clip->clipDuration - clip->clipStartOffset->doubleValue());
-			if (clip->coreLength->floatValue() > maxLen)
-				clip->coreLength->setValue(maxLen);
-		}
-	}
-	if (!isOverlap && clipManager.items.size() == 1
-		&& totalTimeExpandedForFile != clip->filePath->stringValue()
-		&& clip->getTotalLength() > sequence->totalTime->doubleValue()
-		&& clip->getTotalLength() > 0)
-	{
-		totalTimeExpandedForFile = clip->filePath->stringValue();
-		clip->time->setValue(0);
-		sequence->totalTime->setUndoableValue(sequence->totalTime->doubleValue(), clip->getTotalLength());
-	}
+
 	markPlaybackDirty();
 }
 
 void VideoLayer::playerFileEnd(VideoPlayerEngine* player)
 {
 	if (settingPlayState) return;
+
+	if (player == probePlayer.get())
+	{
+		if (pendingProbeClip != nullptr && !player->isFileLoaded())
+		{
+			if (!pendingProbeClip.wasObjectDeleted())
+				NLOG(niceName, "Could not probe video file : " + pendingProbeClip->filePath->stringValue());
+			pendingProbeClip = nullptr;
+			probeNeedsPoster = false;
+		}
+		return;
+	}
+
 	const bool isOverlap = player == overlapPlayer.get();
 	WeakReference<VideoLayerClip>& pending = isOverlap ? pendingOverlapLoadClip : pendingLoadClip;
 	WeakReference<VideoLayerClip>& loaded = isOverlap ? loadedOverlapClip : loadedClip;
@@ -382,13 +501,9 @@ void VideoLayer::syncPlaybackState()
 			if (std::abs(player->getPosition()) > 0.05)
 				player->setPosition(0.0f);
 			if (sequence->isPlaying->boolValue())
-			{
-				if (!player->isPlaying()) player->play();
-			}
+				player->play();
 			else if (player->isPlaying())
-			{
 				player->pause();
-			}
 			return;
 		}
 
@@ -407,19 +522,23 @@ void VideoLayer::syncPlaybackState()
 		{
 			player->setPlaySpeed(sequence->playSpeed->floatValue());
 			const double drift = std::abs((double) localTime - player->getPosition());
-			if (forceSeek)
+			const bool nearStart = localTime < 0.05f;
+			const bool needForce = forceSeek || player->reachedEOF()
+				|| (nearStart && !player->isPlaying());
+			if (needForce)
 			{
-				// Loop / scrub: always snap. A clip that starts at sequence time 0
-				// stays loaded across the wrap, so stale lastTimePos≈0 + keep-open
-				// EOF pause can look like "already playing at 0" and skip recovery
-				// (shifting the clip forward works because it unloads at t=0).
+				// Loop / scrub / t≈0 after keep-open EOF: always snap. A clip that
+				// starts at sequence time 0 stays loaded across the wrap, so stale
+				// lastTimePos≈0 + EOF pause can look like "already playing at 0".
 				player->setPosition(localTime);
 				player->play();
 			}
-			else if (!player->isPlaying())
+			else
 			{
 				// Mid-play hr-seeks freeze video for ~1–2s while audio keeps going.
 				if (drift > 0.1) player->setPosition(localTime);
+				// Always re-assert pause=0 while the sequence plays (keep-open can
+				// leave mpv paused while isPlaying() is still stale-true).
 				player->play();
 			}
 		}
@@ -442,6 +561,18 @@ void VideoLayer::syncPlaybackState()
 
 	forceResyncOnPlay = false;
 	needsResync = false;
+
+	// Poster capture needs an active composition GL surface. If none shows up,
+	// drop the probe after a short wait — duration is already applied.
+	if (probeNeedsPoster && pendingProbeClip != nullptr && !pendingProbeClip.wasObjectDeleted())
+	{
+		if (++probePosterWaitTicks > 90)
+			finishProbePoster(pendingProbeClip.get());
+	}
+	else
+	{
+		probePosterWaitTicks = 0;
+	}
 }
 
 void VideoLayer::handleAsyncUpdate()
@@ -533,24 +664,28 @@ void VideoLayer::clipSourceLoaded(VideoLayerClip* clip)
 
 	if (clip == nullptr || clip->filePath->stringValue().isEmpty()) return;
 
-	// Load synchronously instead of raising an async update : the message posted by
-	// markPlaybackDirty() right after a file drop is not guaranteed to be delivered before
-	// the transport starts, so the block kept its default length until the first Play.
-	// updateCurrentClip() can also report no valid clip while the sequence is still being
-	// constructed, so fall back to the clip that raised the event.
+	// Probe duration/length immediately (independent of the playhead). Playback
+	// load stays playhead-driven via syncPlaybackState / loadCurrentClip.
+	startClipMediaProbe(clip);
+
 	if (currentClip == nullptr || currentClip.wasObjectDeleted())
 		currentClip = clip;
 
-	loadCurrentClip();
+	if (currentClip == clip)
+		loadCurrentClip();
 
 	markPlaybackDirty();
 }
 
 void VideoLayer::clipParamChanged(VideoLayerClip* clip)
 {
-	if (clip == nullptr || (clip != currentClip && clip != overlapClip)) return;
+	if (clip == nullptr) return;
 
-	// The throttled sync picks up volume and fade edits while playing.
+	// Moving a clip onto t=0 (or editing in-point) while it stays loaded must
+	// force a seek/play recovery — keep-open EOF otherwise looks like "already at 0".
+	if (clip == currentClip || clip == overlapClip)
+		needsResync = true;
+
 	markPlaybackDirty();
 }
 
@@ -608,12 +743,7 @@ void VideoLayer::sequenceLooped(Sequence*)
 
 void VideoLayer::sequencePlayStateChanged(Sequence*)
 {
-	// Default off: Play is unpause when already prerolled. Only seek when drift
-	// is large; never stack a second force-seek from syncPlaybackState.
-	forceResyncOnPlay = false;
-
 	updateCurrentClip();
-	markPlaybackDirty();
 
 	// Instant transport response : drive the player from this message-thread
 	// callback so pause and play hit the player immediately, instead of waiting
@@ -625,6 +755,8 @@ void VideoLayer::sequencePlayStateChanged(Sequence*)
 		moviePlayer->unload();
 		loadedClip = nullptr;
 		pendingLoadClip = nullptr;
+		forceResyncOnPlay = false;
+		markPlaybackDirty();
 		return;
 	}
 
@@ -634,15 +766,18 @@ void VideoLayer::sequencePlayStateChanged(Sequence*)
 	{
 		if (enabled->boolValue())
 		{
+			const float localTime = getLocalTime();
+			const double drift = std::abs((double) localTime - moviePlayer->getPosition());
+			const bool nearStart = localTime < 0.05f;
+			// Force seek at t≈0 / EOF so keep-open pause cannot skip recovery.
+			forceResyncOnPlay = nearStart || moviePlayer->reachedEOF()
+				|| (moviePlayer->isFileLoaded() && !moviePlayer->isPlaying() && nearStart);
+
 			moviePlayer->setPlaySpeed(sequence->playSpeed->floatValue());
 			applyVolumeToPlayer();
 			if (moviePlayer->isFileLoaded())
 			{
-				const float localTime = getLocalTime();
-				const double drift = std::abs((double) localTime - moviePlayer->getPosition());
-				// Already on the playhead (paused preroll) → unpause only.
-				// Seeking here with hr-seek stalls video then audio for ~1–2s.
-				if (drift > 0.1)
+				if (forceResyncOnPlay || drift > 0.1)
 					moviePlayer->setPosition(localTime);
 				moviePlayer->play();
 			}
@@ -650,6 +785,7 @@ void VideoLayer::sequencePlayStateChanged(Sequence*)
 	}
 	else
 	{
+		forceResyncOnPlay = false;
 		if (moviePlayer->isPlaying()) moviePlayer->pause();
 		if (moviePlayer->isFileLoaded())
 		{
@@ -658,6 +794,8 @@ void VideoLayer::sequencePlayStateChanged(Sequence*)
 				moviePlayer->setPosition(localTime);
 		}
 	}
+
+	markPlaybackDirty();
 }
 
 void VideoLayer::loadOverlapClip()
