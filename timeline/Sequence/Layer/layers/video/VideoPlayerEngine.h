@@ -43,7 +43,9 @@ public:
 	// completion is reported asynchronously via Listener::playerFileLoaded().
 	// When the engine has no GL context yet, it stores the path and starts
 	// loading as soon as setupGL() succeeds later.
-	virtual bool load(const juce::String& filePath) = 0;
+	// startTime is the media in-point (seconds) — trimmed/spliced snippets must
+	// open there so the first decoded frame is not source t=0.
+	virtual bool load(const juce::String& filePath, double startTime = 0.0) = 0;
 	virtual void unload() = 0;
 
 	// Loading state
@@ -62,6 +64,8 @@ public:
 
 	// Seeking & position
 	virtual void setPosition(double pos) = 0;
+	// Same as setPosition but never early-outs against a cached time (clip switch).
+	virtual void setPositionForced(double pos) { setPosition(pos); }
 	virtual double getPosition() const = 0;
 	virtual double getDuration() const = 0;
 	// True while a seek is in flight. Compositor can hold the last FBO frame.
@@ -120,7 +124,7 @@ public:
 	NullVideoPlayer() {}
 	~NullVideoPlayer() override {}
 
-	bool load(const juce::String& filePath) override
+	bool load(const juce::String& filePath, double /*startTime*/ = 0.0) override
 	{
 		currentFilePath = filePath;
 		return true;
