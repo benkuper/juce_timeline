@@ -227,7 +227,10 @@ void VideoLayer::loadCurrentClip()
 		moviePlayer->unload();
 	loadedClip = nullptr;
 	pendingLoadClip = currentClip;
-	if (!moviePlayer->load(path))
+	// Open (or re-aim) at the clip media in-point so trimmed snippets do not
+	// flash / hold source frame 0 before an async seek lands.
+	const double startTime = (double) getLocalTimeForClip(currentClip.get());
+	if (!moviePlayer->load(path, startTime))
 	{
 		pendingLoadClip = nullptr;
 		lastLoadFailed = true;
@@ -374,14 +377,19 @@ void VideoLayer::playerFileLoaded(VideoPlayerEngine* player)
 	lastLoadFailedPath.clear();
 	applyMediaInfoToClip(clip, player->getDuration());
 
-	// Playback slot finished loading while the sequence is already running —
-	// seek/play immediately instead of waiting on the throttled sync.
-	if (sequence != nullptr && sequence->isPlaying->boolValue() && enabled->boolValue()
-		&& !isOverlap && currentClip == clip)
+	// Always force-seek to the clip's media time after load (includes clipStartOffset).
+	// loadfile can still land briefly at t=0 even with start=; same-file clip
+	// switches must not early-out against a stale cached time-pos.
+	const bool activeSlot = !isOverlap && currentClip == clip;
+	const bool activeOverlap = isOverlap && overlapClip == clip;
+	if (sequence != nullptr && enabled->boolValue() && (activeSlot || activeOverlap))
 	{
 		const float localTime = getLocalTimeForClip(clip);
-		player->setPosition(localTime);
-		player->play();
+		player->setPositionForced(localTime);
+		if (sequence->isPlaying->boolValue())
+			player->play();
+		else if (player->isPlaying())
+			player->pause();
 	}
 
 	markPlaybackDirty();
@@ -522,14 +530,16 @@ void VideoLayer::syncPlaybackState()
 		{
 			player->setPlaySpeed(sequence->playSpeed->floatValue());
 			const double drift = std::abs((double) localTime - player->getPosition());
-			const bool nearStart = localTime < 0.05f;
+			// Clip-relative start (not media time): trimmed fragments have
+			// localTime ≈ clipStartOffset at their in-point, which is not ≈0.
+			const float clipLocal = sequence->currentTime->floatValue() - clip->time->floatValue();
+			const bool nearStart = clipLocal < 0.05f;
 			const bool needForce = forceSeek || player->reachedEOF()
 				|| (nearStart && !player->isPlaying());
 			if (needForce)
 			{
-				// Loop / scrub / t≈0 after keep-open EOF: always snap. A clip that
-				// starts at sequence time 0 stays loaded across the wrap, so stale
-				// lastTimePos≈0 + EOF pause can look like "already playing at 0".
+				// Loop / scrub / clip in-point after keep-open EOF: always snap.
+				// Seek to media time (localTime includes clipStartOffset).
 				player->setPosition(localTime);
 				player->play();
 			}
@@ -768,8 +778,11 @@ void VideoLayer::sequencePlayStateChanged(Sequence*)
 		{
 			const float localTime = getLocalTime();
 			const double drift = std::abs((double) localTime - moviePlayer->getPosition());
-			const bool nearStart = localTime < 0.05f;
-			// Force seek at t≈0 / EOF so keep-open pause cannot skip recovery.
+			const float clipLocal = (currentClip != nullptr && !currentClip.wasObjectDeleted())
+				? sequence->currentTime->floatValue() - currentClip->time->floatValue()
+				: localTime;
+			const bool nearStart = clipLocal < 0.05f;
+			// Force seek at clip in-point / EOF so keep-open pause cannot skip recovery.
 			forceResyncOnPlay = nearStart || moviePlayer->reachedEOF()
 				|| (moviePlayer->isFileLoaded() && !moviePlayer->isPlaying() && nearStart);
 
@@ -823,7 +836,8 @@ void VideoLayer::loadOverlapClip()
 		overlapPlayer->unload();
 	loadedOverlapClip = nullptr;
 	pendingOverlapLoadClip = overlapClip;
-	if (!overlapPlayer->load(path))
+	const double startTime = (double) getLocalTimeForClip(overlapClip.get());
+	if (!overlapPlayer->load(path, startTime))
 	{
 		pendingOverlapLoadClip = nullptr;
 		NLOG(niceName, "Could not load overlapping video file : " + path);
