@@ -68,6 +68,11 @@ VideoLayerClip::~VideoLayerClip()
 	masterReference.clear();
 }
 
+bool VideoLayerClip::isStillImage() const
+{
+	return filePath != nullptr && VideoFileHelpers::isStillImageFile(filePath->stringValue());
+}
+
 void VideoLayerClip::onContainerParameterChangedInternal(Parameter* p)
 {
 	LayerBlock::onContainerParameterChangedInternal(p);
@@ -79,7 +84,8 @@ void VideoLayerClip::onContainerParameterChangedInternal(Parameter* p)
 	}
 
 	// Video has no stretch factor: core cannot exceed remaining media.
-	if ((p == coreLength || p == clipStartOffset) && clipDuration > 0.01)
+	// Stills have no real media duration — length is purely a timeline choice.
+	if ((p == coreLength || p == clipStartOffset) && clipDuration > 0.01 && !isStillImage())
 	{
 		const float maxLen = (float) juce::jmax(0.1, clipDuration - clipStartOffset->doubleValue());
 		if (coreLength->floatValue() > maxLen + 0.0005f)
@@ -94,8 +100,11 @@ void VideoLayerClip::onContainerParameterChangedInternal(Parameter* p)
 
 void VideoLayerClip::setCoreLength(float value, bool stretch, bool stickToCoreEnd)
 {
+	const bool still = isStillImage();
+
 	// Left-edge drag (stickToCoreEnd): trim the media in-point, same as audio clips.
-	if (stickToCoreEnd && clipStartOffset != nullptr)
+	// Stills are a single frame — leave clipStartOffset alone.
+	if (stickToCoreEnd && clipStartOffset != nullptr && !still)
 	{
 		const float offsetToAdd = value - coreLength->floatValue();
 		const float maxOffset = (float) juce::jmax(0.0, (clipDuration > 0.01 ? clipDuration : (double) clipLength->floatValue())
@@ -103,7 +112,7 @@ void VideoLayerClip::setCoreLength(float value, bool stretch, bool stickToCoreEn
 		clipStartOffset->setValue(juce::jlimit(0.0f, maxOffset, clipStartOffset->floatValue() - offsetToAdd));
 	}
 
-	if (clipDuration > 0.01)
+	if (clipDuration > 0.01 && !still)
 	{
 		const float maxLen = (float) juce::jmax(0.1, clipDuration - (clipStartOffset != nullptr ? clipStartOffset->doubleValue() : 0.0));
 		value = juce::jmin(value, maxLen);

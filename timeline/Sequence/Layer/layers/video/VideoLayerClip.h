@@ -61,6 +61,7 @@ public:
 
 	double clipDuration;
 
+	bool isStillImage() const;
 	float getRenderOpacity() const { return opacity->floatValue(); }
 	float getManualFadeFactor(double timelineTime);
 	float getRenderScaleX() const { return (size->floatValue() / 100.0f) * (width->floatValue() / 100.0f); }
