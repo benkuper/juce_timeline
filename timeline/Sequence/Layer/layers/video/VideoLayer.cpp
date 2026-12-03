@@ -240,20 +240,34 @@ void VideoLayer::playerFileLoaded(VideoPlayerEngine* player)
 	lastLoadFailed = false;
 	lastLoadFailedPath.clear();
 	clip->clipDuration = player->getDuration();
-	if (clip->clipDuration <= 0.01f && VideoFileHelpers::isStillImageFile(clip->filePath->stringValue()))
-		clip->clipDuration = 10.0f;
-	clip->clipLength->setValue((float) clip->clipDuration);
-	if (!clip->coreLength->isOverriden)
+	if (clip->isStillImage())
 	{
-		clip->coreLength->defaultValue = clip->clipLength->floatValue();
-		clip->coreLength->resetValue();
+		// mpv/VLC report a short artificial duration for photos (often ~1s).
+		// That must not cap timeline length — a still can be shown as long as needed.
+		clip->clipDuration = 0;
+		constexpr float kDefaultStillLength = 5.0f;
+		clip->clipLength->setValue(kDefaultStillLength);
+		if (!clip->coreLength->isOverriden)
+		{
+			clip->coreLength->defaultValue = kDefaultStillLength;
+			clip->coreLength->resetValue();
+		}
 	}
-	else if (clip->clipDuration > 0.01)
+	else
 	{
-		// Previously stretched past media — clamp so play never walks into EOF.
-		const float maxLen = (float) juce::jmax(0.1, clip->clipDuration - clip->clipStartOffset->doubleValue());
-		if (clip->coreLength->floatValue() > maxLen)
-			clip->coreLength->setValue(maxLen);
+		clip->clipLength->setValue((float) clip->clipDuration);
+		if (!clip->coreLength->isOverriden)
+		{
+			clip->coreLength->defaultValue = clip->clipLength->floatValue();
+			clip->coreLength->resetValue();
+		}
+		else if (clip->clipDuration > 0.01)
+		{
+			// Previously stretched past media — clamp so play never walks into EOF.
+			const float maxLen = (float) juce::jmax(0.1, clip->clipDuration - clip->clipStartOffset->doubleValue());
+			if (clip->coreLength->floatValue() > maxLen)
+				clip->coreLength->setValue(maxLen);
+		}
 	}
 	if (!isOverlap && clipManager.items.size() == 1
 		&& totalTimeExpandedForFile != clip->filePath->stringValue()
@@ -359,6 +373,24 @@ void VideoLayer::syncPlaybackState()
 		if (player == nullptr || clip == nullptr || !player->isFileLoaded()) return;
 		const float localTime = getLocalTimeForClip(clip);
 		const double mediaDuration = clip->clipDuration;
+		const bool still = clip->isStillImage();
+
+		// Stills are one frame: keep the decoder parked on it for the whole
+		// timeline span (length is independent of the artificial media duration).
+		if (still)
+		{
+			if (std::abs(player->getPosition()) > 0.05)
+				player->setPosition(0.0f);
+			if (sequence->isPlaying->boolValue())
+			{
+				if (!player->isPlaying()) player->play();
+			}
+			else if (player->isPlaying())
+			{
+				player->pause();
+			}
+			return;
+		}
 
 		// Past the real media end (stretched block / EOF): hold the last frame.
 		// Calling play() here re-arms pause=0 every tick and spam-logs "play".
