@@ -94,6 +94,15 @@ void VideoLayerClip::onContainerParameterChangedInternal(Parameter* p)
 
 void VideoLayerClip::setCoreLength(float value, bool stretch, bool stickToCoreEnd)
 {
+	// Left-edge drag (stickToCoreEnd): trim the media in-point, same as audio clips.
+	if (stickToCoreEnd && clipStartOffset != nullptr)
+	{
+		const float offsetToAdd = value - coreLength->floatValue();
+		const float maxOffset = (float) juce::jmax(0.0, (clipDuration > 0.01 ? clipDuration : (double) clipLength->floatValue())
+			- (double) coreLength->minimumValue);
+		clipStartOffset->setValue(juce::jlimit(0.0f, maxOffset, clipStartOffset->floatValue() - offsetToAdd));
+	}
+
 	if (clipDuration > 0.01)
 	{
 		const float maxLen = (float) juce::jmax(0.1, clipDuration - (clipStartOffset != nullptr ? clipStartOffset->doubleValue() : 0.0));
