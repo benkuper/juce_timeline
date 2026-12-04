@@ -55,6 +55,8 @@ public:
 	bool pendingSync = false;
 
 	juce::uint32 lastResyncTimeMs = 0;
+	// Soft mid-play drift seeks: throttle so occasional clock skew cannot spam hr-seeks.
+	juce::uint32 lastSoftSeekTimeMs = 0;
 	juce::uint32 lastSyncMs = 0;
 	String totalTimeExpandedForFile;
 

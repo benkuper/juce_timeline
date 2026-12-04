@@ -464,6 +464,47 @@ void VideoLayer::syncPlaybackState()
 
 	if (currentClip == nullptr || currentClip.wasObjectDeleted() || currentClip->filePath->stringValue().isEmpty())
 	{
+		// Prefetch the next clip while playing through a gap so decoder + AO are
+		// already warm at the in-point (cold load on entry hitching for ~2–3s).
+		VideoLayerClip* upcoming = nullptr;
+		if (sequence->isPlaying->boolValue() && enabled->boolValue())
+		{
+			if (auto* next = dynamic_cast<VideoLayerClip*>(
+					clipManager.getNextBlockAtTime(sequence->currentTime->floatValue())))
+			{
+				const float until = next->time->floatValue() - sequence->currentTime->floatValue();
+				if (until >= 0.0f && until <= 4.0f && next->filePath->stringValue().isNotEmpty())
+					upcoming = next;
+			}
+		}
+
+		if (upcoming != nullptr)
+		{
+			const String path = upcoming->filePath->stringValue();
+			const bool already = (loadedClip == upcoming || pendingLoadClip == upcoming)
+				&& moviePlayer->getFilePath() == path
+				&& (moviePlayer->isFileLoaded() || pendingLoadClip == upcoming);
+			if (!already)
+			{
+				if (moviePlayer->isFileLoaded() && moviePlayer->getFilePath() != path)
+					moviePlayer->unload();
+				loadedClip = nullptr;
+				pendingLoadClip = upcoming;
+				const double inPoint = upcoming->clipStartOffset != nullptr
+					? upcoming->clipStartOffset->doubleValue() : 0.0;
+				if (!moviePlayer->load(path, inPoint))
+					pendingLoadClip = nullptr;
+			}
+			if (moviePlayer->isPlaying()) moviePlayer->pause();
+			if (overlapPlayer->isFileLoaded() || pendingOverlapLoadClip != nullptr)
+				overlapPlayer->unload();
+			loadedOverlapClip = nullptr;
+			pendingOverlapLoadClip = nullptr;
+			forceResyncOnPlay = false;
+			needsResync = false;
+			return;
+		}
+
 		moviePlayer->unload();
 		overlapPlayer->unload();
 		loadedClip = nullptr;
@@ -545,8 +586,16 @@ void VideoLayer::syncPlaybackState()
 			}
 			else
 			{
-				// Mid-play hr-seeks freeze video for ~1–2s while audio keeps going.
-				if (drift > 0.1) player->setPosition(localTime);
+				// Mid-play hr-seeks hitch A/V harder than a bit of drift. Only
+				// correct large skew, and at most once every ~1.5s.
+				constexpr double kSoftDriftSec = 0.5;
+				constexpr juce::uint32 kSoftSeekCooldownMs = 1500;
+				const juce::uint32 now = juce::Time::getMillisecondCounter();
+				if (drift > kSoftDriftSec && (now - lastSoftSeekTimeMs) >= kSoftSeekCooldownMs)
+				{
+					lastSoftSeekTimeMs = now;
+					player->setPosition(localTime);
+				}
 				// Always re-assert pause=0 while the sequence plays (keep-open can
 				// leave mpv paused while isPlaying() is still stale-true).
 				player->play();
@@ -790,7 +839,9 @@ void VideoLayer::sequencePlayStateChanged(Sequence*)
 			applyVolumeToPlayer();
 			if (moviePlayer->isFileLoaded())
 			{
-				if (forceResyncOnPlay || drift > 0.1)
+				// Match soft mid-play tolerance — avoid an hr-seek on every Play
+				// when clocks are only slightly apart.
+				if (forceResyncOnPlay || drift > 0.5)
 					moviePlayer->setPosition(localTime);
 				moviePlayer->play();
 			}
