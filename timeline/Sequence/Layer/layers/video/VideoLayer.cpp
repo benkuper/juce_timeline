@@ -586,8 +586,16 @@ void VideoLayer::syncPlaybackState()
 			}
 			else
 			{
-				// Mid-play hr-seeks freeze video for ~1–2s while audio keeps going.
-				if (drift > 0.1) player->setPosition(localTime);
+				// Mid-play hr-seeks hitch A/V harder than a bit of drift. Only
+				// correct large skew, and at most once every ~1.5s.
+				constexpr double kSoftDriftSec = 0.5;
+				constexpr juce::uint32 kSoftSeekCooldownMs = 1500;
+				const juce::uint32 now = juce::Time::getMillisecondCounter();
+				if (drift > kSoftDriftSec && (now - lastSoftSeekTimeMs) >= kSoftSeekCooldownMs)
+				{
+					lastSoftSeekTimeMs = now;
+					player->setPosition(localTime);
+				}
 				// Always re-assert pause=0 while the sequence plays (keep-open can
 				// leave mpv paused while isPlaying() is still stale-true).
 				player->play();
@@ -831,7 +839,9 @@ void VideoLayer::sequencePlayStateChanged(Sequence*)
 			applyVolumeToPlayer();
 			if (moviePlayer->isFileLoaded())
 			{
-				if (forceResyncOnPlay || drift > 0.1)
+				// Match soft mid-play tolerance — avoid an hr-seek on every Play
+				// when clocks are only slightly apart.
+				if (forceResyncOnPlay || drift > 0.5)
 					moviePlayer->setPosition(localTime);
 				moviePlayer->play();
 			}
