@@ -12,7 +12,8 @@
 
 class SequenceTransportUI :
 	public Component,
-	public Sequence::AsyncListener
+	public Sequence::AsyncListener,
+	public Parameter::AsyncListener
 {
 public:
 	SequenceTransportUI(Sequence * _sequence);
@@ -30,11 +31,20 @@ public:
 	std::unique_ptr<TriggerImageUI> prevCueUI;
 	std::unique_ptr<TriggerImageUI> nextCueUI;
 	std::unique_ptr<BoolToggleUI> loopUI;
+	std::unique_ptr<BoolToggleUI> followUI;
 	std::unique_ptr<BoolToggleUI> snapUI;
-	
+
+	// Transport toggle that mirrors viewFollowTime Never ↔ Playing Only.
+	std::unique_ptr<BoolParameter> followEnabled;
+
 	void resized() override;
 
 	void newMessage(const Sequence::SequenceEvent & e) override;
+	void newMessage(const Parameter::ParameterEvent& e) override;
+
+	static Image createFollowIcon();
+	void syncFollowToggleFromSequence();
+	void applyFollowToggleToSequence();
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SequenceTransportUI)
 };
