@@ -675,16 +675,32 @@ void AudioLayer::sequencePlayStateChanged(Sequence*)
     prevMetronomeBeat = sequence->currentTime->doubleValue() == 0 ? -2 : -1;
     if (!sequence->isPlaying->boolValue()) enveloppe->setValue(0);
     const ScopedLock lock(clipManager.items.getLock());
+    double heardTime = -1;
     for (auto* item : clipManager.items)
     {
         auto* clip = static_cast<AudioLayerClip*>(item);
-        if (!sequence->isPlaying->boolValue() || !clip->isActive->boolValue()) clip->stop();
+        if (!sequence->isPlaying->boolValue() || !clip->isActive->boolValue())
+        {
+            if (!sequence->isPlaying->boolValue() && clip->isActive->boolValue() && heardTime < 0)
+            {
+                const double stretch = clip->stretchFactor->doubleValue();
+                if (stretch > 0)
+                    heardTime = clip->time->doubleValue()
+                        + (clip->transportSource.getCurrentPosition() - clip->clipStartOffset->doubleValue()) * stretch;
+            }
+            clip->stop();
+        }
         else
         {
             clip->transportSource.setPosition(clip->clipStartOffset->doubleValue()
                 + (sequence->hiResAudioTime - clip->time->doubleValue()) / clip->stretchFactor->doubleValue());
             clip->start();
         }
+    }
+    if (!sequence->isPlaying->boolValue() && heardTime >= 0)
+    {
+        const ScopedLock timeLock(sequence->sequenceTimeLock);
+        sequence->hiResAudioTime = jlimit(0.0, sequence->totalTime->doubleValue(), heardTime);
     }
     requestAudioDeclick();
 }

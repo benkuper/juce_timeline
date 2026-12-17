@@ -58,6 +58,9 @@ public:
     AudioDeviceManager * currentManager;
     
 	double hiResAudioTime;
+	// False while a play or pause is being applied, so one sequence cannot
+	// keep advancing while the next one is still being stopped or started.
+	std::atomic<bool> audioClockArmed { false };
 
 	double sampleRate;
 

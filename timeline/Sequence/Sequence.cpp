@@ -121,6 +121,10 @@ void Sequence::setCurrentTime(double time, bool forceOverPlaying, bool seekMode,
     TimeChange change {};
     {
         const ScopedLock lock(sequenceTimeLock);
+        // The playback thread can still be inside a tick when pause begins.
+        // Drop that tick so it cannot move this sequence after the others froze.
+        if (getCurrentThreadId() == getThreadId() && !audioClockArmed.load(std::memory_order_relaxed))
+            return;
         time = jlimit<double>(0, totalTime->doubleValue(), time);
         if (isPlaying->boolValue() && !forceOverPlaying) return;
         if (kind == TimeChangeKind::Automatic)
@@ -530,14 +534,20 @@ void Sequence::onContainerParameterChangedInternal(Parameter* p)
 	}
 	else if (p == isPlaying)
 	{
+		{
+			const ScopedLock lock(sequenceTimeLock);
+			audioClockArmed.store(false, std::memory_order_relaxed);
+		}
 		signalThreadShouldExit();
 		notify();
-		if (getCurrentThreadId() != getThreadId())
-		{
-			waitForThreadToExit(300);
-		}
 
-		if (isPlaying->boolValue())
+		const bool playing = isPlaying->boolValue();
+		// Joining the clock thread here made every later sequence keep playing
+		// for the duration of the wait, so each pause pushed the tracks further apart.
+		if (playing && getCurrentThreadId() != getThreadId())
+			waitForThreadToExit(300);
+
+		if (playing)
 		{
 			if (playSpeed->doubleValue() > 0.0
 				&& currentTime->doubleValue() >= totalTime->doubleValue())
@@ -552,11 +562,16 @@ void Sequence::onContainerParameterChangedInternal(Parameter* p)
 			}
 
 			prevTime = currentTime->floatValue();
-			if (!isThreadRunning()) startThread();
 		}
 
 		sequenceListeners.call(&SequenceListener::sequencePlayStateChanged, this);
 		sequenceNotifier.addMessage(new SequenceEvent(SequenceEvent::PLAY_STATE_CHANGED, this));
+
+		if (playing)
+		{
+			audioClockArmed.store(true, std::memory_order_relaxed);
+			if (!isThreadRunning()) startThread();
+		}
 	}
 	else if (p == playSpeed)
 	{
@@ -712,7 +727,8 @@ void Sequence::run()
 			}
 
 			// A looping sequence must not briefly deactivate blocks at the clamped end point.
-			if (!isSeeking && (!loopParam->boolValue()
+			if (!threadShouldExit() && isPlaying->boolValue()
+				&& !isSeeking && (!loopParam->boolValue()
 				|| (frameTime > 0 && frameTime < totalTime->doubleValue())))
 				setCurrentTime(frameTime);
 
@@ -794,7 +810,7 @@ void Sequence::audioDeviceIOCallbackWithContext(const float* const* inputChannel
 {
 	for (int i = 0; i < numOutputChannels; ++i) FloatVectorOperations::clear(outputChannelData[i], numSamples);
 
-	if (isPlaying->boolValue())
+	if (isPlaying->boolValue() && audioClockArmed.load(std::memory_order_relaxed) && sampleRate > 0)
 	{
 		hiResAudioTime += (numSamples / sampleRate) * playSpeed->floatValue();
 	}
