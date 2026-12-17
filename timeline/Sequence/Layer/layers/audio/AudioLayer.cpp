@@ -21,6 +21,7 @@ AudioLayer::AudioLayer(Sequence* _sequence, var params) :
 	currentGraph(nullptr),
 	currentProcessor(nullptr),
 	channelsCC("Channels"),
+	hasRoutedOutputChannels(false),
 	enveloppe(nullptr),
 	numActiveInputs(0),
 	numActiveOutputs(0),
@@ -30,6 +31,7 @@ AudioLayer::AudioLayer(Sequence* _sequence, var params) :
 	volumeInterpolationAutomation(nullptr),
 	stopAtVolumeInterpolationFinish(false),
 	metronomeCC("Metronome Channels"),
+	hasRoutedMetronomeChannels(false),
 	prevMetronomeBeat(0),
 	settingAudioGraph(false)
 {
@@ -115,15 +117,21 @@ void AudioLayer::setAudioProcessorGraph(AudioProcessorGraph* graph, AudioProcess
 			String channelName = AudioChannelSet::getChannelTypeName(channelSet.getTypeOfChannel(i));
 
 			BoolParameter* b = channelsCC.addBoolParameter("Channel " + String(i + 1) + " : " + channelName, "If enabled, sends audio from this layer to this channel", false);
+			b->forceSaveValue = true;
 			b->setValue(i < 2, false);
 
 			BoolParameter* mb = metronomeCC.addBoolParameter("Channel " + String(i + 1) + " : " + channelName, "If enabled, sends audio from this layer to this channel", false);
+			mb->forceSaveValue = true;
 			mb->setValue(i < 2, false);
 		}
 	}
 
 	channelsCC.loadJSONData(channelsData);
 	metronomeCC.loadJSONData(metronomeData);
+	if (hasRoutedOutputChannels || hasRoutedMetronomeChannels)
+		applyRememberedRouting();
+	else
+		adoptSavedRoutingFromParameters();
 
 	audioOutputGraphID = outputGraphID;
 
@@ -153,13 +161,61 @@ void AudioLayer::refreshOutputChannels()
 	for (int i = 0; i < numChannels; ++i)
 	{
 		const String name = "Channel " + String(i + 1) + " : " + AudioChannelSet::getChannelTypeName(channelSet.getTypeOfChannel(i));
-		channelsCC.addBoolParameter(name, "If enabled, sends audio from this layer to this channel",
-			i < previousChannels.size() ? previousChannels[i] : i < 2);
-		metronomeCC.addBoolParameter(name, "If enabled, sends the metronome to this channel",
-			i < previousMetronome.size() ? previousMetronome[i] : i < 2);
+		const bool outputOn = hasRoutedOutputChannels
+			? routedOutputChannels.contains(i)
+			: (i < previousChannels.size() ? previousChannels[i] : i < 2);
+		const bool metronomeOn = hasRoutedMetronomeChannels
+			? routedMetronomeChannels.contains(i)
+			: (i < previousMetronome.size() ? previousMetronome[i] : i < 2);
+		BoolParameter* channel = channelsCC.addBoolParameter(name, "If enabled, sends audio from this layer to this channel", outputOn);
+		BoolParameter* metronomeChannel = metronomeCC.addBoolParameter(name, "If enabled, sends the metronome to this channel", metronomeOn);
+		channel->forceSaveValue = true;
+		metronomeChannel->forceSaveValue = true;
 	}
 	settingAudioGraph = false;
 	updateSelectedOutChannels();
+}
+
+void AudioLayer::rememberRouting(ControllableContainer& container, Array<int>& indices, bool& hasRouting)
+{
+	indices.clear();
+	for (int i = 0; i < container.controllables.size(); ++i)
+		if (static_cast<BoolParameter*>(container.controllables[i])->boolValue())
+			indices.add(i);
+	hasRouting = true;
+}
+
+void AudioLayer::applyRememberedRouting()
+{
+	auto apply = [](ControllableContainer& container, const Array<int>& indices)
+	{
+		for (int i = 0; i < container.controllables.size(); ++i)
+			static_cast<BoolParameter*>(container.controllables[i])->setValue(indices.contains(i), true);
+	};
+
+	if (hasRoutedOutputChannels) apply(channelsCC, routedOutputChannels);
+	if (hasRoutedMetronomeChannels) apply(metronomeCC, routedMetronomeChannels);
+}
+
+void AudioLayer::adoptSavedRoutingFromParameters()
+{
+	auto adopt = [](ControllableContainer& container, Array<int>& indices, bool& hasRouting)
+	{
+		bool anySaved = false;
+		for (auto* controllable : container.controllables)
+			if (static_cast<BoolParameter*>(controllable)->isOverriden)
+				anySaved = true;
+		if (!anySaved) return;
+
+		indices.clear();
+		for (int i = 0; i < container.controllables.size(); ++i)
+			if (static_cast<BoolParameter*>(container.controllables[i])->boolValue())
+				indices.add(i);
+		hasRouting = true;
+	};
+
+	adopt(channelsCC, routedOutputChannels, hasRoutedOutputChannels);
+	adopt(metronomeCC, routedMetronomeChannels, hasRoutedMetronomeChannels);
 }
 
 AudioLayerProcessor* AudioLayer::createAudioLayerProcessor()
@@ -468,7 +524,12 @@ void AudioLayer::onControllableFeedbackUpdateInternal(ControllableContainer* cc,
 
 	if (cc == &channelsCC || cc == &metronomeCC)
 	{
-		if (!isCurrentlyLoadingData && !settingAudioGraph) updateSelectedOutChannels();
+		if (!isCurrentlyLoadingData && !settingAudioGraph)
+		{
+			if (cc == &channelsCC) rememberRouting(channelsCC, routedOutputChannels, hasRoutedOutputChannels);
+			else rememberRouting(metronomeCC, routedMetronomeChannels, hasRoutedMetronomeChannels);
+			updateSelectedOutChannels();
+		}
 	}
     else if (auto* clip = dynamic_cast<AudioLayerClip*>(c->parentContainer.get()))
     {
@@ -511,11 +572,34 @@ var AudioLayer::getJSONData(bool includeNonOverriden)
 		data.getDynamicObject()->setProperty("channels", channelsCC.getJSONData());
 	}
 
+	auto indicesToVar = [](const Array<int>& indices)
+	{
+		Array<var> values;
+		for (int index : indices) values.add(index);
+		return values;
+	};
+	if (hasRoutedOutputChannels)
+		data.getDynamicObject()->setProperty("selectedOutputChannels", indicesToVar(routedOutputChannels));
+	if (hasRoutedMetronomeChannels)
+		data.getDynamicObject()->setProperty("selectedMetronomeChannels", indicesToVar(routedMetronomeChannels));
+
 	return data;
 }
 
 void AudioLayer::loadJSONDataInternal(var data)
 {
+	auto readIndices = [](var data, const String& key, Array<int>& indices, bool& hasRouting)
+	{
+		if (!data.hasProperty(key)) return;
+		hasRouting = true;
+		indices.clear();
+		if (auto* values = data.getProperty(key, var()).getArray())
+			for (auto& value : *values)
+				indices.add((int) value);
+	};
+	readIndices(data, "selectedOutputChannels", routedOutputChannels, hasRoutedOutputChannels);
+	readIndices(data, "selectedMetronomeChannels", routedMetronomeChannels, hasRoutedMetronomeChannels);
+
 	channelsCC.loadJSONData(data.getProperty("channels", var()));
 	SequenceLayer::loadJSONDataInternal(data);
 	clipManager.loadJSONData(data.getProperty(clipManager.shortName, var()));
@@ -591,16 +675,32 @@ void AudioLayer::sequencePlayStateChanged(Sequence*)
     prevMetronomeBeat = sequence->currentTime->doubleValue() == 0 ? -2 : -1;
     if (!sequence->isPlaying->boolValue()) enveloppe->setValue(0);
     const ScopedLock lock(clipManager.items.getLock());
+    double heardTime = -1;
     for (auto* item : clipManager.items)
     {
         auto* clip = static_cast<AudioLayerClip*>(item);
-        if (!sequence->isPlaying->boolValue() || !clip->isActive->boolValue()) clip->stop();
+        if (!sequence->isPlaying->boolValue() || !clip->isActive->boolValue())
+        {
+            if (!sequence->isPlaying->boolValue() && clip->isActive->boolValue() && heardTime < 0)
+            {
+                const double stretch = clip->stretchFactor->doubleValue();
+                if (stretch > 0)
+                    heardTime = clip->time->doubleValue()
+                        + (clip->transportSource.getCurrentPosition() - clip->clipStartOffset->doubleValue()) * stretch;
+            }
+            clip->stop();
+        }
         else
         {
             clip->transportSource.setPosition(clip->clipStartOffset->doubleValue()
                 + (sequence->hiResAudioTime - clip->time->doubleValue()) / clip->stretchFactor->doubleValue());
             clip->start();
         }
+    }
+    if (!sequence->isPlaying->boolValue() && heardTime >= 0)
+    {
+        const ScopedLock timeLock(sequence->sequenceTimeLock);
+        sequence->hiResAudioTime = jlimit(0.0, sequence->totalTime->doubleValue(), heardTime);
     }
     requestAudioDeclick();
 }

@@ -16,10 +16,13 @@ SequenceTransportUI::SequenceTransportUI(Sequence* _sequence) :
 	timeStepLabel(_sequence->currentTime),
     totalTimeLabel(_sequence->totalTime)
 {
-	timeLabel.maxFontHeight = 20;
+	timeLabel.maxFontHeight = 16;
 	timeLabel.showLabel = false;
+	timeLabel.useCustomTextColor = true;
+	timeLabel.customTextColor = Colour(0xff4ade80);
+	timeLabel.updateUIParams();
 
-	totalTimeLabel.maxFontHeight = 14;
+	totalTimeLabel.maxFontHeight = 12;
 	totalTimeLabel.useCustomTextColor = true;
 	totalTimeLabel.customTextColor = TEXT_COLOR.darker();
 	totalTimeLabel.showLabel = false;
@@ -129,13 +132,17 @@ void SequenceTransportUI::applyFollowToggleToSequence()
 void SequenceTransportUI::resized()
 {
 	Rectangle<int> r = getLocalBounds().reduced(2);
-	Rectangle<int> tr = r.removeFromTop(30);
-	timeStepLabel.setBounds(tr.removeFromRight(40));
-	tr.removeFromLeft(40);
-	timeLabel.setBounds(tr);
-	r.removeFromTop(2);
-	
 	Rectangle<int> pr = r.removeFromBottom(24);
+	r.removeFromBottom(2);
+
+	Rectangle<int> tr = r;
+	Rectangle<int> tickCol = tr.removeFromRight(40);
+	tr.removeFromLeft(40);
+	const int timeRow = jmax(14, tr.getHeight() / 2);
+	timeLabel.setBounds(tr.removeFromTop(timeRow));
+	timeStepLabel.setBounds(tickCol.removeFromTop(timeRow));
+	totalTimeLabel.setBounds(tr);
+
 	togglePlayUI->setBounds(pr.removeFromLeft(pr.getHeight()).reduced(2,0));
 	stopUI->setBounds(pr.removeFromLeft(pr.getHeight()).reduced(4, 2));
 	prevCueUI->setBounds(pr.removeFromLeft(pr.getHeight()).reduced(2));
@@ -143,7 +150,6 @@ void SequenceTransportUI::resized()
 	loopUI->setBounds(pr.removeFromLeft(30).reduced(2));
 	followUI->setBounds(pr.removeFromLeft(30).reduced(4));
 	snapUI->setBounds(pr.removeFromLeft(30).reduced(4));
-	totalTimeLabel.setBounds(pr.removeFromRight(100));
 }
 
 void SequenceTransportUI::newMessage(const Sequence::SequenceEvent& e)

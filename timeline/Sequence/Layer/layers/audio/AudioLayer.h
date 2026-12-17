@@ -38,6 +38,10 @@ public:
 	Array<int> selectedOutChannels;
 	Array<int> clipLocalChannels;
 	var channelsData; //for ghosting
+	// Chosen outputs, kept apart from the channel toggles. Rebuilding those
+	// toggles makes the current choice their default, so a normal save drops it.
+	Array<int> routedOutputChannels;
+	bool hasRoutedOutputChannels;
 
 	FloatParameter* volume;
 	FloatParameter* panning;
@@ -69,6 +73,8 @@ public:
 	ControllableContainer metronomeCC;
 	Array<int> metronomeOutChannels;
 	Array<int> metronomeLocalChannels;
+	Array<int> routedMetronomeChannels;
+	bool hasRoutedMetronomeChannels;
 	std::unique_ptr<Metronome> metronome;
 	SpinLock metronomeLock;
 	int prevMetronomeBeat;
@@ -81,6 +87,9 @@ public:
 
 	void setAudioProcessorGraph(AudioProcessorGraph* graph, AudioProcessorGraph::NodeID graphOutputID = AudioProcessorGraph::NodeID(2));
 	void refreshOutputChannels();
+	void rememberRouting(ControllableContainer& container, Array<int>& indices, bool& hasRouting);
+	void applyRememberedRouting();
+	void adoptSavedRoutingFromParameters();
 	virtual AudioLayerProcessor* createAudioLayerProcessor();
 
 	virtual int getNodeGraphIDIncrement() { return graphIDIncrement++; }
